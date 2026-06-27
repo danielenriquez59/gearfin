@@ -1,0 +1,5 @@
+# Initial state vector y(0) = [x_wg, x_dot_wg, x_a, x_dot_a]
+wing_displacement: 0.3164
+wing_velocity: 0.0
+axle_displacement: 0.04045
+axle_velocity: 0.0

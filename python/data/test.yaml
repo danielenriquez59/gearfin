@@ -1,0 +1,32 @@
+# Runway elevation profile (formerly test.dat)
+points:
+  - time: 0.0
+    elevation: -0.021399094
+    elevation_rate: 0.27217370
+  - time: 0.025
+    elevation: -0.018608421
+    elevation_rate: 0.27906726
+  - time: 0.05
+    elevation: -0.015748813
+    elevation_rate: 0.28596082
+  - time: 0.075
+    elevation: -0.012598451
+    elevation_rate: 0.29153620
+  - time: 0.1
+    elevation: -0.0091933014
+    elevation_rate: 0.31503620
+  - time: 0.125
+    elevation: -0.0058510932
+    elevation_rate: 0.34051494
+  - time: 0.15
+    elevation: -0.0024309578
+    elevation_rate: 0.33422082
+  - time: 0.175
+    elevation: 0.0
+    elevation_rate: 0.34201354
+  - time: 0.2
+    elevation: 0.0
+    elevation_rate: 0.0
+  - time: 0.225
+    elevation: 0.0
+    elevation_rate: 0.0

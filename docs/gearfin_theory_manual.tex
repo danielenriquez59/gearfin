@@ -1,0 +1,651 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{siunitx}
+\usepackage{enumitem}
+\usepackage{graphicx}
+
+\title{GEARFIN Theory Manual\\
+\large Physics, Governing Equations, and Solution Methodology}
+\author{Derived from the transcribed \textsc{gearfin.f} listing\\
+(Appendix~A, Daniels, 1996)}
+\date{\today}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  citecolor=blue,
+  urlcolor=blue
+}
+
+\newcommand{\dd}{\mathrm{d}}
+\newcommand{\vel}{\mathrm{VEL}}
+\newcommand{\grav}{g}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This manual documents the physical model, governing ordinary differential
+equations (ODEs), auxiliary hydraulic and tire relations, and numerical
+solution strategy implemented in the \textsc{Gearfin} landing-gear simulation
+program. The presentation follows the transcribed Fortran source reproduced in
+Appendix~A of Daniels' thesis (pages~77--99), comprising \texttt{PROGRAM GEARFIN}
+and subroutines \texttt{F}, \texttt{FOUT}, \texttt{METPIN}, and \texttt{COEFF}.
+External integrators \texttt{DDRIV2} and \texttt{RKF4} are described at the
+methodology level; the Python reimplementation replaces them with
+\texttt{scipy.integrate.solve\_ivp} while preserving the same right-hand side.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=============================================================================
+\section{Introduction and Scope}
+%=============================================================================
+
+The \textsc{Gearfin} program numerically integrates the time-domain equations of
+motion of an oleo-pneumatic landing gear with hydraulic metering and snubber
+orifices. It was written to simulate drop-test (touchdown) conditions and was
+later extended to taxi/rollout cases using measured or synthetic runway profiles.
+
+The program is organized as a main driver plus four physics subroutines:
+\begin{itemize}[noitemsep]
+  \item \textbf{\texttt{F}} --- evaluates $\dot{\mathbf{y}}$ (the ODE right-hand side);
+  \item \textbf{\texttt{FOUT}} --- identical physics to \texttt{F}, with output recording;
+  \item \textbf{\texttt{METPIN}} --- metering-pin diameter from stroke;
+  \item \textbf{\texttt{COEFF}} --- hydraulic damping and stiffness coefficients
+        $C_1$, $C_2$, $K_1$, $K_2$, plus pressures and main-orifice flow.
+\end{itemize}
+
+Two external integrators are called from the main program:
+\texttt{DDRIV2} (Adams--Moulton predictor--corrector) as the primary method, and
+\texttt{RKF4} (fourth-order Runge--Kutta with variable step) as a fallback when
+discontinuities (e.g.\ friction sign changes) cause the primary integrator to fail.
+
+%=============================================================================
+\section{State Vector and Mechanical Model}
+%=============================================================================
+
+Figure~\ref{fig:schematic} shows the telescoping main landing gear schematic
+from Daniels' thesis (Figure~2-2). The upper mass $M_u$ and lower mass $M_l$
+attach to the wing/gear interface and wheel axle; hydraulic chambers supply
+pressures $P_u$, $P_l$, and $P_s$; the metering pin sets orifice area through
+$D_{\mathrm{pin}}$ and $D_{op}$; snubber holes ($d_s^C$, $d_s^E$) provide
+extension/compression damping; and the tire model ($K_t$, $C_t$) produces
+contact force $F_t$ against ground input $U(t)$.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{schematic_mean_landing_gear.jpg}
+  \caption{Schematic of a telescoping main landing gear (thesis Figure~2-2).
+    Displacements $X_{\mathrm{wg}}$ and $X_a$ correspond to states $y_1$ and
+    $y_3$ in Equation~\eqref{eq:state}.}
+  \label{fig:schematic}
+\end{figure}
+
+\subsection{Generalized coordinates}
+
+Four scalar states define the second-order mechanical system:
+\begin{equation}
+  \mathbf{y} =
+  \begin{bmatrix}
+    y_1 \\ y_2 \\ y_3 \\ y_4
+  \end{bmatrix}
+  =
+  \begin{bmatrix}
+    x_{\mathrm{wg}} \\ \dot{x}_{\mathrm{wg}} \\ x_a \\ \dot{x}_a
+  \end{bmatrix},
+  \label{eq:state}
+\end{equation}
+where
+\begin{itemize}[noitemsep]
+  \item $y_1 = x_{\mathrm{wg}}$ is the vertical position of the wing/gear interface;
+  \item $y_2 = \dot{x}_{\mathrm{wg}}$ is its velocity;
+  \item $y_3 = x_a$ is the vertical position of the wheel axle;
+  \item $y_4 = \dot{x}_a$ is the axle velocity.
+\end{itemize}
+
+Positive direction follows the thesis convention (downward displacement increases
+position). The upper mass $M_u$ (\texttt{MU} in \texttt{piston.dat}) and lower mass
+$M_l$ (\texttt{ML}) are attached to the wing/gear interface and axle respectively.
+
+\subsection{Relative kinematics}
+
+The relative velocity between upper and lower masses, used throughout the
+hydraulic and friction models, is
+\begin{equation}
+  \vel = y_2 - y_4 = \dot{x}_{\mathrm{wg}} - \dot{x}_a.
+  \label{eq:relvel}
+\end{equation}
+
+\subsection{Gas stroke length}
+
+The instantaneous pneumatic stroke (gas-column length) is
+\begin{equation}
+  X_s = X_{s,\max} + y_3 - y_1,
+  \label{eq:xs}
+\end{equation}
+where $X_{s,\max}$ is read as the last entry of \texttt{pin.dat}
+(\texttt{PAR(2*NUM+1)} in the Fortran). Subroutine \texttt{METPIN} uses the
+equivalent form
+\begin{equation}
+  X_s = X_{s,\max} - y_1 + y_3.
+  \label{eq:xs-metpin}
+\end{equation}
+Equations~\eqref{eq:xs} and~\eqref{eq:xs-metpin} are identical.
+
+The stroke $X_s$ appears in the polytropic gas law and in the $K$ coefficients.
+It must remain positive for the pneumatic terms to be physically meaningful.
+
+%=============================================================================
+\section{Input Data and Parameters}
+%=============================================================================
+
+\subsection{Metering pin (\texttt{pin.dat})}
+
+The file supplies:
+\begin{enumerate}[noitemsep]
+  \item \texttt{NUM} --- number of pin slope segments $N$;
+  \item $D_i$, $i=1,\ldots,N$ --- pin diameters at each segment;
+  \item $L_i$, $i=1,\ldots,N$ --- stroke lengths associated with each diameter;
+  \item $X_{s,\max}$ --- maximum stroke.
+\end{enumerate}
+
+\subsection{Piston and structure (\texttt{piston.dat})}
+
+Twelve parameters (\texttt{PAR1} in Fortran) are read in order:
+\begin{center}
+\begin{tabular}{cll}
+  \toprule
+  Index & Symbol & Description \\
+  \midrule
+  1  & $X_{si}$  & Initial charged gas length \\
+  2  & $P_i$     & Initial charge pressure \\
+  3  & $\gamma$  & Polytropic gas exponent \\
+  4  & $D_u$     & Upper chamber diameter (reserved) \\
+  5  & $D_L$     & Lower (main) cylinder bore diameter \\
+  6  & $D_{1RC}$ & Snubber hole diameter, compression \\
+  7  & $D_{1RE}$ & Snubber hole diameter, extension \\
+  8  & $D_{op}$  & Orifice-plate hole diameter \\
+  9  & $D_{pis}$ & Piston shaft diameter \\
+  10 & $M_u$     & Upper system mass \\
+  11 & $M_l$     & Lower (wheel/axle) mass \\
+  12 & $F_{S\max}$ & Maximum seal sticking friction (reserved in active model) \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Initial conditions (\texttt{ic.dat})}
+
+Four values specify $\mathbf{y}(0)$ in the order of Equation~\eqref{eq:state}.
+
+\subsection{Runway profile (user-named file)}
+
+For rollout/taxi cases the file contains:
+\begin{itemize}[noitemsep]
+  \item \texttt{LN} --- number of profile points;
+  \item for $i=1,\ldots,\texttt{LN}$: $\mathrm{TIME}(i)$, $\mathrm{ELEV}(i)$,
+        $\mathrm{ELEVD}(i)$ --- time, runway elevation (m), and elevation rate (m/s).
+\end{itemize}
+
+%=============================================================================
+\section{Metering Pin Geometry (\texttt{METPIN})}
+%=============================================================================
+
+At each state the effective metering-pin diameter $D_{\mathrm{pin}}$ depends on
+stroke $X_s$. The subroutine copies segment data from \texttt{pin.dat}, sets the
+default diameter to the last segment,
+\begin{equation}
+  D_{\mathrm{pin}} \leftarrow D_N,
+\end{equation}
+then linearly interpolates when $X_s$ lies between consecutive length stations
+$L_i$ and $L_{i+1}$:
+\begin{equation}
+  D_{\mathrm{pin}} =
+  D_i + (D_{i+1}-D_i)\,
+  \frac{L_i - X_s}{L_i - L_{i+1}},
+  \qquad
+  L_{i+1} < X_s < L_i.
+  \label{eq:metpin}
+\end{equation}
+
+The interpolated $D_{\mathrm{pin}}$ enters the orifice area calculation in
+\texttt{COEFF}.
+
+%=============================================================================
+\section{Hydraulic Coefficients (\texttt{COEFF})}
+%=============================================================================
+
+Subroutine \texttt{COEFF} computes damping coefficients $C_1$, $C_2$, stiffness
+coefficients $K_1$, $K_2$, and auxiliary hydraulic outputs
+$\mathrm{FLW} = [P_u,\, P_l,\, P_s,\, Q_o]^\top$
+(upper gas pressure, fluid pressure above piston, snubber pressure, and main-orifice
+volumetric flow). The thesis refers to Chapter~2, Equations~(1)--(2) for the
+full derivation; the transcribed code implements the following algebraic form.
+
+\subsection{Geometric areas}
+
+With $\pi/4 \approx 0.7853981$ denoted \texttt{CON}:
+\begin{align}
+  A_{RC} &= \texttt{CON}\, D_{1RC}^2, &
+  A_{RE} &= \texttt{CON}\, D_{1RE}^2, \\
+  A_L    &= \texttt{CON}\, D_L^2, &
+  A_S    &= A_L - \texttt{CON}\, D_{pis}^2, \\
+  A_{OP} &= \texttt{CON}\, D_{op}^2, &
+  A_{\mathrm{pin}} &= \texttt{CON}\, D_{\mathrm{pin}}^2, \\
+  A_O    &= A_{OP} - A_{\mathrm{pin}}, &
+  A_{LS} &= A_L - A_S.
+\end{align}
+
+The effective orifice diameter is
+\begin{equation}
+  D_O = \sqrt{A_O / \texttt{CON}}.
+\end{equation}
+
+Fluid properties in the listing are fixed:
+$\rho = 912\,\mathrm{kg/m^3}$, $\mu = 35\times10^{-3}\,\mathrm{Pa\cdot s}$.
+
+\subsection{Diameter ratios and discharge coefficients}
+
+\begin{align}
+  \beta      &= D_O / D_L, &
+  \beta_c    &= D_{1RC} / D_L, \\
+  \beta_e    &= D_{1RE} \Big/ \sqrt{A_S / (12 \cdot \texttt{CON})}, &
+  C_D        &= \beta^2 - 0.4813\,\beta + 0.8448, \\
+  C_{DC}     &= 0.95\,(0.8\,\beta_c^2 - 0.4813\,\beta_c + 0.8448), &
+  C_{DE}     &= 0.8\,\beta_e^2 - 0.4813\,\beta_e + 0.8448.
+\end{align}
+
+Flow direction is determined by $\vel$ from Equation~\eqref{eq:relvel}.
+
+\subsection{Compression branch ($\vel \ge 0$)}
+
+Twelve snubber holes contribute $A_R = 12\,A_{RC}$. Orifice conductances are
+\begin{align}
+  E_1 &= A_O \cdot 0.95 \cdot C_D \sqrt{\frac{2}{\rho\,(1-\beta^4)}}, \\
+  E_2 &= A_R \cdot C_{DC} \sqrt{\frac{2}{\rho\,(1-\beta_c^4)}}.
+\end{align}
+
+The damping and stiffness coefficients are
+\begin{align}
+  C_1 &= \Bigl[\Bigl(\tfrac{A_{LS}}{E_1}\Bigr)^2
+              - \Bigl(\tfrac{A_S}{E_2}\Bigr)^2\Bigr] A_S
+       - \Bigl(\tfrac{A_{LS}}{E_1}\Bigr)^2 (A_L - A_O),
+  \label{eq:C1-comp} \\
+  C_2 &= \Bigl[\Bigl(\tfrac{A_S}{E_2}\Bigr)^2
+              - \Bigl(\tfrac{A_{LS}}{E_1}\Bigr)^2\Bigr] (A_S - A_R)
+       + \Bigl(\tfrac{A_{LS}}{E_1}\Bigr)^2 (A_L - A_R),
+  \label{eq:C2-comp} \\
+  K_1 &= (A_S - A_L)\, P_i\, X_{si}^{\gamma}, &
+  K_2 &= A_{LS}\, P_i\, X_{si}^{\gamma}.
+  \label{eq:K-comp}
+\end{align}
+
+Pressures and main-orifice flow:
+\begin{align}
+  P_u &= P_i \left(\frac{X_{si}}{X_s}\right)^{\gamma},
+  \label{eq:Pu} \\
+  P_l &= P_u + \left[\frac{A_L - A_S}{E_1}\,\vel\right]^2, \\
+  P_s &= P_l - \left(\frac{A_S\,\vel}{E_2}\right)^2, \\
+  Q_o &= -E_1 \sqrt{P_l - P_u}.
+\end{align}
+
+\subsection{Extension branch ($\vel < 0$)}
+
+For extension, $A_R = 12\,A_{RE}$ and
+\begin{align}
+  E_3 &= A_O \cdot 1.1 \cdot C_D \sqrt{\frac{2}{\rho\,(1-\beta^4)}}, \\
+  E_4 &= A_R \cdot C_{DE} \sqrt{\frac{2}{\rho\,(1-\beta_e^4)}}.
+\end{align}
+
+\begin{align}
+  C_1 &= \Bigl(\tfrac{A_{LS}}{E_3}\Bigr)^2 (A_L - A_O)
+       + \Bigl[\Bigl(\tfrac{A_S}{E_4}\Bigr)^2
+              - \Bigl(\tfrac{A_{LS}}{E_3}\Bigr)^2\Bigr] A_S,
+  \label{eq:C1-ext} \\
+  C_2 &= \Bigl[\Bigl(\tfrac{A_{LS}}{E_3}\Bigr)^2
+              - \Bigl(\tfrac{A_S}{E_4}\Bigr)^2\Bigr] (A_S - A_R)
+       - \Bigl(\tfrac{A_{LS}}{E_3}\Bigr)^2 (A_L - A_R),
+  \label{eq:C2-ext}
+\end{align}
+
+with the same $K_1$, $K_2$ as Equation~\eqref{eq:K-comp}, and
+\begin{align}
+  P_u &= P_i \left(\frac{X_{si}}{X_s}\right)^{\gamma}, \\
+  P_l &= P_u - \left[\frac{A_L - A_S}{E_3}\,\vel\right]^2, \\
+  P_s &= P_l + \left(\frac{A_S\,\vel}{E_4}\right)^2, \\
+  Q_o &= E_3 \sqrt{P_u - P_l}.
+\end{align}
+
+\subsection{Role in the equations of motion}
+
+The hydraulic model enters the upper and lower force balances through
+velocity-squared damping and stroke-dependent stiffness:
+\begin{equation}
+  C_i\,\vel^2 + K_i \left(\frac{1}{X_s}\right)^{\gamma},
+  \qquad i = 1,2.
+  \label{eq:hyd-force}
+\end{equation}
+
+%=============================================================================
+\section{Ground Excitation}
+%=============================================================================
+
+The tire model uses a ground-relative deflection $y_3 + U(t)$, where $U(t)$ is
+runway elevation and $\dot{U}(t)$ its time derivative. Three modes appear in the
+transcribed \texttt{F}/\texttt{FOUT} subroutines.
+
+\subsection{Runway profile (linear interpolation)}
+
+For $t \in [\mathrm{TIME}(i),\,\mathrm{TIME}(i+1))$:
+\begin{align}
+  U(t)   &= \mathrm{ELEV}(i)
+           + \frac{\mathrm{ELEV}(i+1)-\mathrm{ELEV}(i)}
+                  {\mathrm{TIME}(i+1)-\mathrm{TIME}(i)}
+             \,(t - \mathrm{TIME}(i)),
+  \label{eq:runway-u} \\
+  \dot{U}(t) &= \mathrm{ELEVD}(i)
+           + \frac{\mathrm{ELEVD}(i+1)-\mathrm{ELEVD}(i)}
+                  {\mathrm{TIME}(i+1)-\mathrm{TIME}(i)}
+             \,(t - \mathrm{TIME}(i)).
+  \label{eq:runway-udot}
+\end{align}
+
+\subsection{AM-2 repair mat bump (analytic profile)}
+
+At taxi speed $V_{\mathrm{taxi}} = 20\;\mathrm{kn} = 20 \times 0.5144444\;\mathrm{m/s}$,
+define distance $x = V_{\mathrm{taxi}}\, t$ and geometry (feet converted to metres):
+\begin{align}
+  A_a &= 15 \times 0.3048, &
+  B_b &= A_a + 4 \times 0.3048, \\
+  C_c &= B_b + 70 \times 0.3048, &
+  D_d &= C_c + 4 \times 0.3048, \\
+  h   &= 1.5/39.37\;\mathrm{m}.
+\end{align}
+
+Then $U$ and $\dot{U}$ follow a trapezoidal bump:
+\begin{equation}
+  U(x) =
+  \begin{cases}
+    0 & x < A_a \text{ or } x > D_d, \\[4pt]
+    h\,\dfrac{x-A_a}{B_b-A_a} & A_a \le x \le B_b, \\[8pt]
+    h & B_b < x < C_c, \\[4pt]
+    -h\,\dfrac{x-C_c}{D_d-C_c} + h & C_c \le x \le D_d,
+  \end{cases}
+\end{equation}
+with $\dot{U} = (\dd U/\dd x)\, V_{\mathrm{taxi}}$ on ramp segments and
+$\dot{U}=0$ on the flat crest.
+
+In the original Fortran listing both runway interpolation and the AM-2 block are
+present sequentially; the AM-2 block overwrites $U$ and $\dot{U}$ unless commented
+out. For landing/drop tests the toggled lines \texttt{U=0.0; UDOT=0.0} disable
+ground input.
+
+%=============================================================================
+\section{Tire Model}
+%=============================================================================
+
+Define tire deflection $\delta = y_3 + U$. The transcribed experimental stiffness
+(in SI force per unit deflection after unit conversion) is
+\begin{equation}
+  K_T = \Bigl[
+    -252\,(39.37\,\delta)^2
+    + 1397\,(39.37\,\delta)
+    + 4267
+  \Bigr] \times (39.37 \times 4.4482).
+  \label{eq:Kt}
+\end{equation}
+
+Tire damping uses a constant $C_T = 5000$. Force components:
+\begin{align}
+  F_{TK} &= K_T\,\delta + 130 \times 4.4482, &
+  F_{TC} &= C_T\,(\dot{y}_4 + \dot{U}), \\
+  F_T    &= F_{TK} + F_{TC} & \text{if } \delta \ge 0, \\
+  F_T    &= 0                 & \text{if } \delta < 0 \quad \text{(no ground contact)}.
+  \label{eq:tire-force}
+\end{align}
+
+%=============================================================================
+\section{Force Balances and Friction}
+%=============================================================================
+
+\subsection{Net forces before friction}
+
+With gravitational acceleration $\grav = 9.81\,\mathrm{m/s^2}$ and lift set to
+zero in the active listing ($L_{\mathrm{lift}} = 0$):
+\begin{align}
+  F_1 &= M_u\,\grav - L_{\mathrm{lift}}
+       + C_1\,\vel^2 + K_1 \left(\frac{1}{X_s}\right)^{\gamma},
+  \label{eq:F1} \\
+  F_2 &= M_l\,\grav + C_2\,\vel^2 + K_2 \left(\frac{1}{X_s}\right)^{\gamma}
+       - F_T.
+  \label{eq:F2}
+\end{align}
+
+$F_1$ is the net force on the upper mass; $F_2$ on the lower mass.
+
+\subsection{Karnopp friction model}
+
+Seal friction uses a hyperbolic-tangent slip law with magnitude parameter
+\texttt{TEMP}$=400$ (lbf scale converted to newtons):
+\begin{equation}
+  F_{\mathrm{frict}} =
+  -\tanh\!\left(\frac{\vel}{0.008}\right) \times 400 \times 4.4482.
+  \label{eq:frict}
+\end{equation}
+
+Stick/slip logic uses
+\begin{equation}
+  \Delta = |F_1 - F_2|, \qquad
+  F_R = 2740 \times 4.4482\;\mathrm{N},
+  \qquad
+  \delta_{\mathrm{stick}} = 0.0009\;\mathrm{m/s}.
+\end{equation}
+The value $F_R = 2740 \times 4.4482$ follows subroutine \texttt{FOUT}; subroutine
+\texttt{F} in the same listing uses $2689 \times 4.4482$.
+
+\paragraph{Case 1 --- Stiction.}
+If $\Delta < F_R$ and $|\vel| < \delta_{\mathrm{stick}}$, viscous $C_i\vel^2$ terms
+are removed and a stick force enforces compatible accelerations:
+\begin{align}
+  F_1 &\leftarrow M_u\,\grav + K_1 \left(\frac{1}{X_s}\right)^{\gamma}, \\
+  F_2 &\leftarrow M_l\,\grav + K_2 \left(\frac{1}{X_s}\right)^{\gamma} - F_T, \\
+  F_{\mathrm{stick}} &= \frac{M_l F_1 - M_u F_2}{M_u + M_l}.
+\end{align}
+
+\paragraph{Case 2 --- Sliding.}
+Otherwise the friction force~\eqref{eq:frict} is applied in opposition to relative
+motion between piston and cylinder.
+
+\paragraph{Case 3 --- Airborne.}
+If $\delta < 0$ (tire off ground) and $X_s > X_{s,\max}$, the gear and tire move
+together: $\dot{y}_3 = y_2$ and accelerations use $F_{\mathrm{stick}}$ from the
+stiction branch if it was computed.
+
+%=============================================================================
+\section{Governing ODEs (\texttt{F})}
+%=============================================================================
+
+The state derivatives follow the second-order structure
+$\dot{y}_1 = y_2$, $\dot{y}_3 = y_4$, with accelerations from force balances.
+
+\paragraph{Stiction (Case 1).}
+\begin{equation}
+  \dot{y}_2 = \frac{F_1}{M_u} - \frac{F_{\mathrm{stick}}}{M_u}, \qquad
+  \dot{y}_4 = \frac{F_2}{M_l} + \frac{F_{\mathrm{stick}}}{M_l}.
+  \label{eq:ode-stick}
+\end{equation}
+
+\paragraph{Sliding (Case 2).}
+\begin{equation}
+  \dot{y}_2 = \frac{F_1}{M_u} + \frac{F_{\mathrm{frict}}}{M_u}, \qquad
+  \dot{y}_4 = \frac{F_2}{M_l} - \frac{F_{\mathrm{frict}}}{M_l}.
+  \label{eq:ode-slip}
+\end{equation}
+
+\paragraph{Airborne (Case 3).}
+When active:
+\begin{equation}
+  \dot{y}_2 = \frac{F_1}{M_u} - \frac{F_{\mathrm{stick}}}{M_u}, \qquad
+  \dot{y}_3 = y_2, \qquad
+  \dot{y}_4 = \frac{F_2}{M_l} + \frac{F_{\mathrm{stick}}}{M_l}.
+  \label{eq:ode-air}
+\end{equation}
+
+In compact form,
+\begin{equation}
+  \dot{\mathbf{y}} = \mathbf{f}(t,\,\mathbf{y}),
+\end{equation}
+where $\mathbf{f}$ is evaluated by calling \texttt{METPIN} and \texttt{COEFF} at
+each $(t,\mathbf{y})$.
+
+Figure~\ref{fig:flow} summarizes the evaluation sequence.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox{0.92\linewidth}{
+    \small
+    \textbf{Right-hand-side evaluation flow (subroutine \texttt{F})}\\[6pt]
+    Read $M_u$, $M_l$, $\gamma$ \ $\rightarrow$
+    Compute $X_s$ \ $\rightarrow$
+    \texttt{METPIN}($D_{\mathrm{pin}}$) \ $\rightarrow$
+    \texttt{COEFF}($C_1,C_2,K_1,K_2,P_u,P_l,P_s,Q_o$) \\[4pt]
+    $\rightarrow$ Ground model ($U$, $\dot{U}$) \ $\rightarrow$
+    Tire ($K_T$, $F_T$) \ $\rightarrow$
+    $F_1$, $F_2$ \ $\rightarrow$
+    Karnopp friction / stiction / airborne \ $\rightarrow$
+    $\dot{\mathbf{y}}$
+  }}
+  \caption{Evaluation order in \texttt{F} and \texttt{FOUT}.}
+  \label{fig:flow}
+\end{figure}
+
+%=============================================================================
+\section{Numerical Solution Methodology}
+%=============================================================================
+
+\subsection{Original Fortran driver (\texttt{PROGRAM GEARFIN})}
+
+The main program integrates from $t=0$ to
+\begin{equation}
+  t_{\mathrm{final}} = \Delta t \times N_{\mathrm{out}},
+  \qquad
+  \Delta t = 2.5\times10^{-4}\;\mathrm{s},
+  \qquad
+  N_{\mathrm{out}} = 160000,
+\end{equation}
+giving $t_{\mathrm{final}} = 40\;\mathrm{s}$ by default.
+
+For each output index $L = 1,\ldots,N_{\mathrm{out}}$:
+\begin{enumerate}
+  \item Set target time $t_{\mathrm{out}} = \Delta t \cdot L$.
+  \item Call \texttt{DDRIV2} to advance the state from current $t$ to
+        $t_{\mathrm{out}}$ with relative tolerance $\varepsilon = 10^{-6}$ and
+        absolute weight $\mathrm{EWT} = 10^{-15}$.
+  \item If \texttt{DDRIV2} returns error state $\pm 3$ (excessive work per step),
+        switch to \texttt{RKF4} with tolerance $10^{-5}$, $h_{\min}=10^{-15}$,
+        $h_{\max}=10^{-2}$, retry until $t_{\mathrm{out}}$ is reached, then resume
+        \texttt{DDRIV2}.
+  \item Every 40 steps ($\Delta t_{\mathrm{record}} = 40\,\Delta t = 0.01\;\mathrm{s}$),
+        call \texttt{FOUT} to append output files.
+\end{enumerate}
+
+This hybrid strategy addresses discontinuities introduced by the Karnopp model
+when $\vel$ crosses zero or when stick/slip branches switch.
+
+\subsection{Python reimplementation}
+
+The Python port (\texttt{python/gearfin/}) replaces \texttt{DDRIV2}/\texttt{RKF4}
+with \texttt{scipy.integrate.solve\_ivp}:
+\begin{itemize}[noitemsep]
+  \item integrate over $t \in [0,\, t_{\mathrm{final}}]$;
+  \item evaluate the solution at $t_k = k \cdot (40\,\Delta t)$, $k=0,1,\ldots$;
+  \item default method \texttt{RK45} with $\texttt{rtol}=10^{-6}$, $\texttt{atol}=10^{-15}$;
+  \item call the merged \texttt{evaluate\_and\_record} (equivalent to \texttt{FOUT})
+        at each output time.
+\end{itemize}
+
+The ODE right-hand side is identical in structure to \texttt{F}; physics is
+centralized in one module to avoid the Fortran duplication between \texttt{F} and
+\texttt{FOUT}.
+
+%=============================================================================
+\section{Output Variables}
+%=============================================================================
+
+Five ASCII files are written (Fortran format \texttt{E14.4} per field):
+
+\begin{center}
+\begin{tabular}{lll}
+  \toprule
+  File & Contents & Physical meaning \\
+  \midrule
+  \texttt{y.out}    & $y_1,y_2,y_3,y_4$ & State vector \\
+  \texttt{tfaa.out} & $t$, $F_{\mathrm{frict}}$, $\dot{y}_2$, $\dot{y}_4$
+                    & Time, friction, upper/lower accelerations \\
+  \texttt{check.out}& $F_R$, $F_1$, $F_2$, $\vel$ & Stick threshold and forces \\
+  \texttt{hydr.out} & $P_u$, $P_l$, $P_s$, $Q_o$ & Hydraulic pressures and flow \\
+  \texttt{tire.out} & $U$, $\dot{U}$, $K_T$, $C_T$ & Ground input and tire coeffs. \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+These files were originally post-processed in MATLAB (\texttt{gdplta.m}) to produce
+stroke, relative velocity, and pressure plots in engineering units.
+
+%=============================================================================
+\section{Constants and Auxiliary Parameters in the Listing}
+%=============================================================================
+
+\begin{center}
+\begin{tabular}{ll}
+  \toprule
+  Symbol / name & Value in transcribed code \\
+  \midrule
+  $\grav$ (\texttt{GRAV}) & $9.81\;\mathrm{m/s^2}$ \\
+  Stop-block height \texttt{STP} & $9.5/39.37\;\mathrm{m}$ (defined, reserved) \\
+  Tire damping $C_T$ & $5000$ \\
+  Tire preload & $130\;\mathrm{lbf} \times 4.4482$ \\
+  Friction velocity scale & $0.008\;\mathrm{m/s}$ \\
+  Stiction velocity band $\delta_{\mathrm{stick}}$ & $0.0009\;\mathrm{m/s}$ \\
+  Fluid density $\rho$ & $912\;\mathrm{kg/m^3}$ \\
+  Fluid viscosity $\mu$ & $0.035\;\mathrm{Pa\cdot s}$ \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+%=============================================================================
+\section{Summary}
+%=============================================================================
+
+The \textsc{Gearfin} model couples:
+\begin{enumerate}[noitemsep]
+  \item a two-degree-of-freedom vertical mass--spring--damper representation of
+        wing/gear and axle;
+  \item oleo-pneumatic stiffness via polytropic gas law ($K_i \propto X_s^{-\gamma}$);
+  \item hydraulic damping through orifice and snubber flow ($C_i \vel^2$);
+  \item geometry-dependent metering-pin orifice area;
+  \item a quadratic experimental tire contact model;
+  \item Karnopp friction with explicit stick, slip, and airborne regimes.
+\end{enumerate}
+
+Subroutine \texttt{F} assembles these into a four-state ODE integrated in time.
+Understanding \texttt{METPIN} and \texttt{COEFF} is prerequisite to interpreting
+forces in \texttt{check.out} and \texttt{hydr.out}; understanding the friction
+branch logic is prerequisite to interpreting \texttt{tfaa.out} and to choosing
+appropriate integrator settings when porting the code to modern environments.
+
+%=============================================================================
+\begin{thebibliography}{9}
+\bibitem{daniels1996}
+J.~N.~Daniel,
+\emph{A Method of Landing Gear Modeling and Simulation with Experimental Validation},
+M.S. thesis, George Washington University / JIAFS, NASA LaRC, 1996.
+Appendix~A program listing (\texttt{gearfin.f}).
+\end{thebibliography}
+
+\end{document}

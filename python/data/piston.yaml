@@ -1,0 +1,13 @@
+# Piston and structure parameters (formerly piston.dat)
+initial_gas_length: 0.0889
+initial_charge_pressure: 2571744.47
+polytropic_exponent: 1.1
+upper_chamber_diameter: 0.1524
+main_cylinder_bore_diameter: 0.1524
+snubber_hole_diameter_compression: 0.00398781
+snubber_hole_diameter_extension: 0.001587503
+orifice_plate_hole_diameter: 0.0285877
+piston_shaft_diameter: 0.1397
+upper_mass: 4139.8841
+lower_mass: 145.1
+max_seal_sticking_friction: 511.5455

@@ -1,0 +1,17 @@
+# Metering pin geometry (formerly pin.dat)
+num_segments: 6
+diameters:
+  - 0.0133604
+  - 0.021844
+  - 0.022352
+  - 0.022352
+  - 0.026162
+  - 0.026162
+segment_lengths:
+  - 0.4461
+  - 0.353314
+  - 0.277114
+  - 0.112014
+  - 0.035814
+  - -0.0254
+max_stroke: 0.383286
